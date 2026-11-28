@@ -95,12 +95,13 @@ static void update_policy_online(void)
 		if (!policy) {
 			pr_err("%s: cpufreq policy not found for cpu%d\n",
 							__func__, i);
-			return;
+			continue;
 		}
 
 		cpumask_andnot(&online_cpus, &online_cpus,
 						policy->related_cpus);
 		boost_adjust_notify(policy);
+		cpufreq_cpu_put(policy);
 	}
 	put_online_cpus();
 }
@@ -349,22 +350,24 @@ int input_boost_init(void)
 		if (!policy) {
 			pr_err("%s: cpufreq policy not found for cpu%d\n",
 							__func__, cpu);
-			return -ESRCH;
+			ret = -ESRCH;
+			goto err_remove_requests;
 		}
 
 		ret = freq_qos_add_request(&policy->constraints, req,
 						FREQ_QOS_MIN, policy->min);
+		cpufreq_cpu_put(policy);
 		if (ret < 0) {
 			pr_err("%s: Failed to add freq constraint (%d)\n",
 							__func__, ret);
-			return ret;
+			goto err_remove_requests;
 		}
 	}
 
 	ret = input_register_handler(&inputboost_input_handler);
 	if (ret < 0) {
 		pr_err("%s: Failed to register input handler\n", __func__);
-		return ret;
+		goto err_remove_requests;
 	}
 
 	cookie = panel_event_notifier_register(
@@ -374,4 +377,13 @@ int input_boost_init(void)
 		pr_err("%s: Failed to register panel notifier\n", __func__);
 
 	return 0;
+
+err_remove_requests:
+	for_each_possible_cpu(cpu) {
+		req = &per_cpu(qos_req, cpu);
+		if (freq_qos_request_active(req))
+			freq_qos_remove_request(req);
+	}
+	destroy_workqueue(input_boost_wq);
+	return ret;
 }
