@@ -1301,6 +1301,30 @@ static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	return rc;
 }
 
+#ifndef CONFIG_MI_CHARGER_M81
+static int battery_psy_apply_thermal_limit_locked(struct battery_chg_dev *bcdev)
+{
+	int effective = bcdev->curr_thermal_level > bcdev->user_thermal_level ?
+			bcdev->curr_thermal_level : bcdev->user_thermal_level;
+	int rc;
+
+	if (bcdev->num_thermal_levels <= 0)
+		return 0;
+
+	if (effective < 0)
+		effective = 0;
+	else if (effective >= bcdev->num_thermal_levels)
+		effective = bcdev->num_thermal_levels - 1;
+
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
+				BATT_CHG_CTRL_LIM, effective);
+	if (rc < 0)
+		pr_err("Failed to set ccl:%d, rc=%d\n", effective, rc);
+
+	return rc;
+}
+#endif
+
 static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 					int val)
 {
@@ -1323,12 +1347,19 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	if (val < 0 || val >= bcdev->num_thermal_levels)
 		return -EINVAL;
 
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_lock(&bcdev->thermal_lock);
+	bcdev->curr_thermal_level = val;
+	rc = battery_psy_apply_thermal_limit_locked(bcdev);
+	mutex_unlock(&bcdev->thermal_lock);
+#else
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_LIM, val);
 	if (rc < 0)
 		pr_err("Failed to set ccl:%d, rc=%d\n", val, rc);
 
 	bcdev->curr_thermal_level = val;
+#endif
 
 	pr_err("chg_type=%s tl:=%d  ffc:=%d, pd_verifed:=%d\n",get_usb_type_name(pst->prop[XM_PROP_REAL_TYPE]),
 			bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE], pst->prop[XM_PROP_PD_VERIFED]);
@@ -1711,6 +1742,13 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 			pr_err("Failed to set ICL(%u uA), rc=%d\n",
 				bcdev->usb_icl_ua, rc);
 	}
+
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_lock(&bcdev->thermal_lock);
+	if (bcdev->curr_thermal_level > 0 || bcdev->user_thermal_level > 0)
+		battery_psy_apply_thermal_limit_locked(bcdev);
+	mutex_unlock(&bcdev->thermal_lock);
+#endif
 }
 
 static int wireless_fw_send_firmware(struct battery_chg_dev *bcdev,
@@ -2394,6 +2432,49 @@ static ssize_t charging_enabled_show(struct class *c,
 static CLASS_ATTR_RW(charging_enabled);
 
 #ifndef CONFIG_MI_CHARGER_M81
+static ssize_t charge_thermal_limit_store(struct class *c,
+					  struct class_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int max_levels = bcdev->num_thermal_levels > 0 ?
+			 bcdev->num_thermal_levels : MAX_THERMAL_LEVEL;
+	int val, prev, rc;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	if (val < 0 || val > 15 || val >= max_levels)
+		return -EINVAL;
+
+	mutex_lock(&bcdev->thermal_lock);
+	prev = bcdev->user_thermal_level;
+	bcdev->user_thermal_level = val;
+	rc = battery_psy_apply_thermal_limit_locked(bcdev);
+	if (rc < 0)
+		bcdev->user_thermal_level = prev;
+	mutex_unlock(&bcdev->thermal_lock);
+
+	return rc < 0 ? rc : count;
+}
+
+static ssize_t charge_thermal_limit_show(struct class *c,
+					 struct class_attribute *attr,
+					 char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val;
+
+	mutex_lock(&bcdev->thermal_lock);
+	val = bcdev->user_thermal_level;
+	mutex_unlock(&bcdev->thermal_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+}
+static CLASS_ATTR_RW(charge_thermal_limit);
+
 static ssize_t manual_bypass_show(struct class *c, struct class_attribute *attr,
 				  char *buf)
 {
@@ -2469,6 +2550,7 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_usb_typec_compliant.attr,
 #ifndef CONFIG_MI_CHARGER_M81
 	&class_attr_manual_bypass.attr,
+	&class_attr_charge_thermal_limit.attr,
 #endif
 	&class_attr_charging_enabled.attr,
 	NULL,
@@ -3025,6 +3107,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 #ifndef CONFIG_MI_CHARGER_M81
 	mutex_init(&bcdev->bypass_lock);
+	mutex_init(&bcdev->thermal_lock);
+	bcdev->user_thermal_level = 0;
 #endif
 	mutex_init(&bcdev->rw_lock);
 	init_rwsem(&bcdev->state_sem);
