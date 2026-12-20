@@ -560,7 +560,7 @@ static ssize_t verify_digest_store(struct class *c,
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	u8 random_1s[BATTERY_DIGEST_LEN + 1] = {0};
-	char kbuf_1s[70] = {0};
+	char kbuf_1s[2 * BATTERY_DIGEST_LEN + 1] = {0};
 	u8 random_2s[BATTERY_DIGEST_LEN + 1] = {0};
 	char kbuf_2s[2 * BATTERY_DIGEST_LEN + 1] = {0};
 	int rc;
@@ -573,8 +573,12 @@ static ssize_t verify_digest_store(struct class *c,
 		rc = write_verify_digest_prop_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_PROP_VERIFY_DIGEST, random_2s);
 	} else {
+		size_t copy_len = count > 0 ? count - 1 : 0;
+
+		if (copy_len >= sizeof(kbuf_1s))
+			copy_len = sizeof(kbuf_1s) - 1;
 		memset(kbuf_1s, 0, sizeof(kbuf_1s));
-		strncpy(kbuf_1s, buf, count - 1);
+		memcpy(kbuf_1s, buf, copy_len);
 		StringToHex(kbuf_1s, random_1s, &i);
 		rc = write_verify_digest_prop_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_PROP_VERIFY_DIGEST, random_1s);
@@ -1489,7 +1493,9 @@ static ssize_t request_vdm_cmd_store(struct class *c,
 	unsigned char data[32];
 	int ccount;
 
-	ret = sscanf(buf, "%d,%s\n", &cmd, buffer);
+	ret = sscanf(buf, "%d,%63s\n", &cmd, buffer);
+	if (ret != 2)
+		return -EINVAL;
 
 	StringToHex(buffer, data, &ccount);
 	usbpd_request_vdm_cmd(bcdev, cmd, (unsigned int *)data);
